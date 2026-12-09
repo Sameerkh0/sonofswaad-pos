@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Son of Swaad - Counter POS</title>
+    <link rel="manifest" href="manifest.json">
+    <meta name="theme-color" content="#ff9800">
+    <script src="https://socket.io"></script>
+    <style>
+        body { font-family: 'Segoe UI', Arial, sans-serif; background: #121212; color: #fff; margin: 0; padding: 15px; }
+        .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #333; padding-bottom: 10px; }
+        .header h2 { margin: 0; font-size: 20px; color: #ff9800; }
+        .badge { padding: 5px 10px; border-radius: 20px; font-size: 12px; font-weight: bold; background: #333; color: #ff9800; }
+        .stats-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin: 15px 0; }
+        .stat-box { background: #1e1e1e; padding: 12px; border-radius: 10px; text-align: center; border: 1px solid #333; }
+        .stat-box h3 { margin: 0; font-size: 12px; color: #aaa; }
+        .stat-box p { margin: 5px 0 0; font-size: 19px; font-weight: bold; color: #4caf50; }
+        .card-box { background: #1e1e1e; padding: 15px; border-radius: 10px; margin-bottom: 15px; border: 1px solid #2c2c2c; }
+        input, textarea { width: 100%; padding: 10px; border-radius: 8px; border: 1px solid #444; background: #262626; color: #fff; box-sizing: border-box; font-size: 14px; margin-top: 6px; }
+        .order-card { background: #1e1e1e; border-left: 5px solid #ff9800; padding: 14px; border-radius: 8px; margin-bottom: 15px; }
+        .order-text { white-space: pre-line; background: #262626; padding: 10px; border-radius: 6px; margin: 10px 0; font-size: 14px; line-height: 1.4; }
+        .btn-group { display: flex; gap: 8px; margin-top: 10px; }
+        button { flex: 1; padding: 11px; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 13px; }
+        .btn-wa { background: #25D366; color: #000; }
+        .btn-print { background: #2196F3; color: #fff; }
+        .btn-add { background: #ff9800; color: #000; width: 100%; margin-top: 8px; }
+        .btn-reset { background: #d32f2f; color: #fff; padding: 6px 12px; font-size: 12px; flex: none; }
+        @media print {
+            body * { visibility: hidden; }
+            #print-area, #print-area * { visibility: visible; }
+            #print-area { position: absolute; left: 0; top: 0; width: 100%; color: #000; background: #fff; }
+        }
+    </style>
+</head>
+<body>
+
+    <div class="header">
+        <h2>🍽️ Son of Swaad POS</h2>
+        <div>
+            <span id="conn-status" class="badge">Offline Mode</span>
+            <button class="btn-reset" onclick="resetDay()">Reset</button>
+        </div>
+    </div>
+
+    <!-- QR & Server Connection Box -->
+    <div id="qr-box" class="card-box" style="text-align: center; margin-top: 15px;">
+        <div style="font-size: 13px; color: #ccc; margin-bottom: 8px;">WhatsApp Auto-Sync (Server URL):</div>
+        <div style="display: flex; gap: 6px;">
+            <input type="text" id="server-url" value="http://localhost:3000" placeholder="http://localhost:3000">
+            <button onclick="connectServer()" style="background: #4caf50; color: #fff; flex: none; padding: 0 15px;">Connect</button>
+        </div>
+        <div id="qr-container" style="display:none; margin-top: 15px;">
+            <p style="font-size: 13px; color: #ff9800;">WhatsApp > Linked Devices से स्कैन करें:</p>
+            <img id="qr-img" src="" style="width: 210px; height: 210px; border-radius: 8px; border: 4px solid #fff;">
+        </div>
+    </div>
+
+    <!-- Live Counters -->
+    <div class="stats-grid">
+        <div class="stat-box"><h3>कुल ऑर्डर (Orders)</h3><p id="total-orders">0</p></div>
+        <div class="stat-box"><h3>बेस अमाउंट (Base)</h3><p id="base-amount">₹0</p></div>
+        <div class="stat-box"><h3>GST (5% अलग से)</h3><p id="gst-amount">₹0</p></div>
+        <div class="stat-box"><h3>ग्रैंड टोटल (Total)</h3><p id="grand-total" style="color:#ff9800;">₹0</p></div>
+    </div>
+
+    <!-- Rider Number Save -->
+    <div class="card-box">
+        <label style="font-size: 12px; color: #aaa;">राइडर का WhatsApp नंबर (91 के साथ):</label>
+        <input type="number" id="rider-num" placeholder="उदा. 919876543210" onchange="saveRider()">
+    </div>
+
+    <!-- Manual Order Paste (Bina Server ke bhi chalega) -->
+    <div class="card-box">
+        <label style="font-size: 12px; color: #aaa;">मैनुअल / WhatsApp ऑर्डर पेस्ट करें:</label>
+        <textarea id="manual-text" rows="3" placeholder="कस्टमर का WhatsApp ऑर्डर मैसेज यहाँ पेस्ट करें (जिसमें Total: ₹... लिखा हो)"></textarea>
+        <button class="btn-add" onclick="addManualOrder()">+ ऑर्डर जोड़ें और स्लिप बनाएं</button>
+    </div>
+
+    <!-- Live Orders List -->
+    <div id="orders-list"></div>
+
+    <!-- Hidden Print Area -->
+    <div id="print-area" style="display:none;"></div>
+
+    <script>
+        let socket = null;
+        const GST_RATE = 0.05; // 5% GST
+        let stats = JSON.parse(localStorage.getItem('pos_stats')) || { orders: 0, base: 0, gst: 0 };
+
+        // Load Saved Data
+        document.getElementById('rider-num').value = localStorage.getItem('rider_num') || '';
+        if(localStorage.getItem('server_url')) {
+            document.getElementById('server-url').value = localStorage.getItem('server_url');
+        }
+        updateStatsUI();
+
+        function saveRider() {
+            localStorage.setItem('rider_num', document.getElementById('rider-num').value.trim());
+        }
+
+        function connectServer() {
+            const url = document.getElementById('server-url').value.trim();
+            localStorage.setItem('server_url', url);
+            if(socket) socket.disconnect();
+
+            socket = io(url);
+            document.getElementById('conn-status').innerText = 'Connecting...';
+
+            socket.on('qr', (src) => {
+                document.getElementById('qr-container').style.display = 'block';
+                document.getElementById('qr-img').src = src;
+                document.getElementById('conn-status').innerText = 'Scan QR';
+            });
+
+            socket.on('status', (status) => {
+                if (status === 'connected') {
+                    document.getElementById('qr-container').style.display = 'none';
+                    document.getElementById('conn-status').innerText = '🟢 Live Connected';
+                    document.getElementById('conn-status').style.color = '#4caf50';
+                }
+            });
+
+            socket.on('new_order', (data) => {
+                processOrder(data.text, '+' + data.sender, data.time);
+            });
+        }
+
+        function addManualOrder() {
+            const text = document.getElementById('manual-text').value.trim();
+            if(!text) return alert('कृपया पहले ऑर्डर का मैसेज पेस्ट करें!');
+            const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            processOrder(text, 'Counter / WA', time);
+            document.getElementById('manual-text').value = '';
+        }
+
+        function processOrder(text, sender, time) {
+            const match = text.match(/Total:\s*₹?(\d+(\.\d+)?)/i);
+            let amount = match ? parseFloat(match[1]) : 0;
+            let gst = amount * GST_RATE;
+            let finalAmt = amount + gst;
+
+            if (amount > 0) {
+                stats.orders += 1;
+                stats.base += amount;
+                stats.gst += gst;
+                localStorage.setItem('pos_stats', JSON.stringify(stats));
+                updateStatsUI();
+            }
+
+            const list = document.getElementById('orders-list');
+            const card = document.createElement('div');
+            card.className = 'order-card';
+
+            const slipText = `*SON OF SWAAD - ORDER SLIP*\nTime: ${time}\nCustomer: ${sender}\n------------------------\n${text}\n------------------------\nBase Amount: ₹${amount.toFixed(2)}\nGST (5%): ₹${gst.toFixed(2)}\n*GRAND TOTAL: ₹${finalAmt.toFixed(2)}*`;
+
+            card.innerHTML = `
+                <div style="display:flex; justify-content:space-between; font-size:12px; color:#aaa;">
+                    <span>📱 ${sender}</span>
+                    <span>🕒 ${time}</span>
+                </div>
+                <div class="order-text">${text}</div>
+                ${amount > 0 ? `<div style="font-size:13px; color:#4caf50;">Base: ₹${amount} | GST (5%): ₹${gst.toFixed(2)} | <b style="color:#ff9800;">Total: ₹${finalAmt.toFixed(2)}</b></div>` : ''}
+                <div class="btn-group">
+                    <button class="btn-wa" onclick="sendToRider('${encodeURIComponent(slipText)}')">📲 Send Slip (WhatsApp)</button>
+                    <button class="btn-print" onclick="printSlip('${encodeURIComponent(slipText)}')">🖨️ Print Slip</button>
+                </div>
+            `;
+            list.prepend(card);
+        }
+
+        function updateStatsUI() {
+            document.getElementById('total-orders').innerText = stats.orders;
+            document.getElementById('base-amount').innerText = '₹' + stats.base.toFixed(2);
+            document.getElementById('gst-amount').innerText = '₹' + stats.gst.toFixed(2);
+            document.getElementById('grand-total').innerText = '₹' + (stats.base + stats.gst).toFixed(2);
+        }
+
+        function sendToRider(encodedText) {
+            const riderNum = document.getElementById('rider-num').value.trim();
+            if (!riderNum) return alert('कृपया ऊपर राइडर का WhatsApp नंबर डालें!');
+            window.open(`https://wa.me{riderNum}?text=${encodedText}`, '_blank');
+        }
+
+        function printSlip(encodedText) {
+            const text = decodeURIComponent(encodedText).replace(/\*/g, '').replace(/\n/g, '<br>');
+            const printArea = document.getElementById('print-area');
+            printArea.style.display = 'block';
+      
